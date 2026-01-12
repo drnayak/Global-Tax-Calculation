@@ -4,11 +4,12 @@ import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { useOrganizations, useContacts, useProducts } from "@/hooks/use-masters";
+import { useProducts, useCreateProduct } from "@/hooks/use-products";
 import { useCreateInvoice } from "@/hooks/use-invoices";
-import { Plus, Trash2, Loader2, Info } from "lucide-react";
+import { useOrganizations } from "@/hooks/use-organizations";
+import { useContacts } from "@/hooks/use-contacts";
+import { Plus, Trash2, Loader2 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 
 type LineItem = {
   productId: string;
