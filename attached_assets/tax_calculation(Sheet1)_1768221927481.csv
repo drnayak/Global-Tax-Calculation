@@ -1,0 +1,16 @@
+Shipping add,GST,PST,,,
+Monitoba,5,8,,,
+Product Name,Product Category,Item Value, Tax Rate,Tax Value,Remarks
+Product 1,Non Grosery,1000,"GST-5,PST-8",130,"As per the document, the product category is Non-Grocery. Therefore, first determine the shipping address and their applicable tax rates of 5% and 8%. The item-wise tax value can be calculated as follows: Item Value * 5% + Item Value * 8%. For example, for an item value of 1000, the tax value would be (1000 * 5%) + (1000 * 8%) = 50 + 80 = 130."
+Product 2,Non Grosery,1500,"GST-5,PST-8",195,"As per the document, the product category is Non-Grocery. Therefore, first determine the shipping address and their applicable tax rates of 5% and 8%. The item-wise tax value can be calculated as follows: Item Value * 5% + Item Value * 8%. For example, for an item value of 1500, the tax value would be (1500 * 5%) + (1500 * 8%) = 75 + 120 = 195"
+Product 3,Grosery,500,0,0,"As per the document, the product category is Grocery, so no tax is applicable"
+,Item Total,3000,,,Sum of Item Value
+,Freight /Other Charges,500,,,
+,Sub total,3500,,,Sum of Item Total and Freight/Other Charges
+,Tax,,,,
+,GST-5,,,,
+,150,,,,"As per the document, GST at 5% is calculated. Take the previous item-wise GST (50 + 75) and add the GST on freight charges (500 * 5% = 25). Therefore, the total GST is (125 + 25 = 150)."""
+,PST-8,,,,
+,200,,,,"As per the document, PST at 8% is calculated. Take the previous item-wise GST (80 + 120 = 200)."
+,Total Tax ,350,,,SUM OF GST AND PST
+,Total ,3850,,,SUM of subtotal and total Tax

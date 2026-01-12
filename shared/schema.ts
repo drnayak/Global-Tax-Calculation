@@ -9,7 +9,7 @@ import { relations } from "drizzle-orm";
 export const organizations = pgTable("organizations", {
   id: serial("id").primaryKey(),
   name: text("name").notNull(),
-  country: text("country").notNull(), // 'IN', 'CA', etc.
+  country: text("country").notNull(), // 'IN', 'CA', 'US'
   state: text("state").notNull(),     // State/Province Code
   gstin: text("gstin"),               // Tax ID
   isSez: boolean("is_sez").default(false),
@@ -35,6 +35,7 @@ export const products = pgTable("products", {
   hsnCode: text("hsn_code"),
   unitPrice: numeric("unit_price").notNull(),
   description: text("description"),
+  category: text("category").default('NON-GROCERY'), // 'GROCERY' or 'NON-GROCERY'
 });
 
 // GL Accounts (Chart of Accounts)
@@ -55,6 +56,8 @@ export const taxRules = pgTable("tax_rules", {
   taxName: text("tax_name").notNull(),     // 'CGST', 'SGST', 'IGST', 'HST', 'PST'
   rate: numeric("rate").notNull(),         // Percentage (e.g., 9.00)
   glAccountId: serial("gl_account_id").references(() => glAccounts.id), // Link to GL for auto-posting
+  isProductCategorySpecific: boolean("is_product_category_specific").default(false),
+  applicableCategories: jsonb("applicable_categories"), // e.g. ["NON-GROCERY"]
 });
 
 // === TRANSACTIONS ===

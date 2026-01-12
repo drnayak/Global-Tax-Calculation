@@ -3,7 +3,6 @@ import type { Server } from "http";
 import { storage } from "./storage";
 import { api } from "@shared/routes";
 import { z } from "zod";
-import { format } from "date-fns";
 
 export async function registerRoutes(
   httpServer: Server,
@@ -81,42 +80,15 @@ export async function registerRoutes(
     res.json({ ...invoice, items });
   });
 
-  // CREATE INVOICE WITH AUTOMATED TAX & ACCOUNTING LOGIC
   app.post(api.invoices.create.path, async (req, res) => {
     const input = api.invoices.create.input.parse(req.body);
     
-    // 1. Fetch Context
     const org = await storage.getOrganization(input.organizationId);
     const contact = await storage.getContact(input.contactId);
     if (!org || !contact) return res.status(400).json({ message: "Invalid Org or Contact" });
 
-    // 2. Determine Tax Rules
     const allRules = await storage.getTaxRulesByCountry(org.country);
-    let applicableRules = [];
-
-    // Tax Logic
-    if (org.country === 'IN') {
-      // India Logic
-      const isIntraState = org.state === contact.state;
-      if (isIntraState) {
-        // Intra-state: CGST + SGST (National rules or State-specific rules)
-        applicableRules = allRules.filter(r => 
-          r.ruleType === 'INTRA_STATE' && 
-          (r.state === null || r.state === org.state)
-        );
-      } else {
-        // Inter-state: IGST
-        applicableRules = allRules.filter(r => r.ruleType === 'INTER_STATE');
-      }
-    } else if (org.country === 'CA') {
-      // Canada Logic: Based on Buyer's (Contact's) Province
-      // Rules usually ALWAYS apply if state matches contact state
-      applicableRules = allRules.filter(r => 
-        r.state === contact.state
-      );
-    }
     
-    // 3. Calculate Totals
     let subtotal = 0;
     let totalTax = 0;
     const processedItems = [];
@@ -125,6 +97,28 @@ export async function registerRoutes(
       const product = await storage.getProduct(item.productId);
       if (!product) continue;
 
+      // Determine applicable rules for this specific product
+      let applicableRules = [];
+      if (org.country === 'IN') {
+        const isIntraState = org.state === contact.state;
+        applicableRules = allRules.filter(r => 
+          (isIntraState ? r.ruleType === 'INTRA_STATE' : r.ruleType === 'INTER_STATE') && 
+          (r.state === null || r.state === org.state)
+        );
+      } else if (org.country === 'CA') {
+        applicableRules = allRules.filter(r => r.state === contact.state);
+      } else {
+        // Default rule for US or others
+        applicableRules = allRules.filter(r => r.ruleType === 'ALWAYS' && (r.state === null || r.state === contact.state));
+      }
+
+      // Filter by product category if rule is specific
+      applicableRules = applicableRules.filter(r => {
+        if (!r.isProductCategorySpecific) return true;
+        const categories = (r.applicableCategories as string[]) || [];
+        return categories.includes(product.category || 'NON-GROCERY');
+      });
+
       const unitPrice = item.unitPrice || Number(product.unitPrice);
       const lineAmount = unitPrice * item.quantity;
       const discount = item.discountAmount || 0;
@@ -132,7 +126,6 @@ export async function registerRoutes(
       
       subtotal += taxableAmount;
 
-      // Calculate Tax for Line
       let lineTaxAmount = 0;
       const lineTaxDetails = [];
 
@@ -148,8 +141,6 @@ export async function registerRoutes(
       }
 
       totalTax += lineTaxAmount;
-      const lineTotal = taxableAmount + lineTaxAmount;
-      
       processedItems.push({
         productId: item.productId,
         quantity: item.quantity,
@@ -157,14 +148,34 @@ export async function registerRoutes(
         discountAmount: discount,
         taxAmount: lineTaxAmount,
         taxDetails: lineTaxDetails,
-        totalPrice: lineTotal
+        totalPrice: taxableAmount + lineTaxAmount
       });
     }
 
     const freight = input.freightAmount || 0;
+    
+    // Apply tax on freight if applicable (standard behavior for GST/HST)
+    // For simplicity, we apply the weighted average tax rate of items to freight or use a specific rule.
+    // Here we use the first applicable rule found for the country to calculate freight tax as per Canadian GST requirement.
+    let freightTax = 0;
+    const freightTaxDetails = [];
+    if (org.country === 'CA' || org.country === 'IN') {
+       // Find basic GST/HST rule for freight
+       const basicRule = allRules.find(r => r.taxName.includes('GST') || r.taxName.includes('HST'));
+       if (basicRule) {
+         freightTax = freight * (Number(basicRule.rate) / 100);
+         freightTaxDetails.push({
+           name: basicRule.taxName + " (Freight)",
+           rate: Number(basicRule.rate),
+           amount: freightTax,
+           glAccountId: basicRule.glAccountId
+         });
+       }
+    }
+
+    totalTax += freightTax;
     const grandTotal = subtotal + totalTax + freight;
 
-    // 4. Save Invoice
     const invoice = await storage.insertInvoice({
       invoiceNumber: `INV-${Date.now()}`,
       date: new Date(input.date),
@@ -172,7 +183,7 @@ export async function registerRoutes(
       organizationId: input.organizationId,
       contactId: input.contactId,
       subtotal: subtotal.toFixed(2),
-      discountTotal: '0', // Can implement header discount later
+      discountTotal: '0',
       taxTotal: totalTax.toFixed(2),
       freightTotal: freight.toFixed(2),
       grandTotal: grandTotal.toFixed(2),
@@ -192,56 +203,38 @@ export async function registerRoutes(
       });
     }
 
-    // 5. Automated Journal Entry
     const je = await storage.createJournalEntry({
       invoiceId: invoice.id,
       date: new Date(input.date),
       description: `${input.type} Invoice #${invoice.invoiceNumber}`
     });
 
-    // Helper to find GL
     const getGl = async (code: string) => {
       const acc = await storage.getGlAccountByCode(code);
-      if (!acc) throw new Error(`GL Account ${code} not found. Please seed data.`);
+      if (!acc) throw new Error(`GL Account ${code} not found.`);
       return acc.id;
     };
 
     if (input.type === 'PURCHASE') {
-      // Dr Purchase, Dr Freight, Dr Tax, Cr AP
       await storage.createJournalLine({ journalEntryId: je.id, glAccountId: await getGl('PURCHASE'), debit: subtotal.toFixed(2), credit: 0 });
-      if (freight > 0) {
-        await storage.createJournalLine({ journalEntryId: je.id, glAccountId: await getGl('FREIGHT'), debit: freight.toFixed(2), credit: 0 });
-      }
+      if (freight > 0) await storage.createJournalLine({ journalEntryId: je.id, glAccountId: await getGl('FREIGHT'), debit: (freight + freightTax).toFixed(2), credit: 0 });
       
-      // Post Taxes (Grouped by GL)
       const taxByGl = new Map<number, number>();
       processedItems.flatMap(i => i.taxDetails).forEach((t: any) => {
-         if (t.glAccountId) {
-           const current = taxByGl.get(t.glAccountId) || 0;
-           taxByGl.set(t.glAccountId, current + t.amount);
-         }
+         if (t.glAccountId) taxByGl.set(t.glAccountId, (taxByGl.get(t.glAccountId) || 0) + t.amount);
       });
       for (const [glId, amount] of taxByGl.entries()) {
         await storage.createJournalLine({ journalEntryId: je.id, glAccountId: glId, debit: amount.toFixed(2), credit: 0 });
       }
-
       await storage.createJournalLine({ journalEntryId: je.id, glAccountId: await getGl('AP'), debit: 0, credit: grandTotal.toFixed(2) });
-
     } else {
-      // SALES: Dr AR, Cr Sales, Cr Freight, Cr Tax
       await storage.createJournalLine({ journalEntryId: je.id, glAccountId: await getGl('AR'), debit: grandTotal.toFixed(2), credit: 0 });
       await storage.createJournalLine({ journalEntryId: je.id, glAccountId: await getGl('SALES'), debit: 0, credit: subtotal.toFixed(2) });
-      if (freight > 0) {
-        await storage.createJournalLine({ journalEntryId: je.id, glAccountId: await getGl('FREIGHT'), debit: 0, credit: freight.toFixed(2) });
-      }
+      if (freight > 0) await storage.createJournalLine({ journalEntryId: je.id, glAccountId: await getGl('FREIGHT'), debit: 0, credit: (freight + freightTax).toFixed(2) });
       
-      // Post Taxes
       const taxByGl = new Map<number, number>();
       processedItems.flatMap(i => i.taxDetails).forEach((t: any) => {
-         if (t.glAccountId) {
-           const current = taxByGl.get(t.glAccountId) || 0;
-           taxByGl.set(t.glAccountId, current + t.amount);
-         }
+         if (t.glAccountId) taxByGl.set(t.glAccountId, (taxByGl.get(t.glAccountId) || 0) + t.amount);
       });
       for (const [glId, amount] of taxByGl.entries()) {
         await storage.createJournalLine({ journalEntryId: je.id, glAccountId: glId, debit: 0, credit: amount.toFixed(2) });
@@ -265,52 +258,41 @@ async function seedData() {
   const orgs = await storage.getOrganizations();
   if (orgs.length > 0) return;
 
-  console.log("Seeding Database...");
-
-  // GL Accounts
   const salesGl = await storage.createGlAccount({ code: 'SALES', name: 'Sales Revenue', type: 'REVENUE', subType: 'SALES' });
   const purchaseGl = await storage.createGlAccount({ code: 'PURCHASE', name: 'Purchase Expense', type: 'EXPENSE', subType: 'PURCHASE' });
   const apGl = await storage.createGlAccount({ code: 'AP', name: 'Accounts Payable', type: 'LIABILITY', subType: 'AP' });
   const arGl = await storage.createGlAccount({ code: 'AR', name: 'Accounts Receivable', type: 'ASSET', subType: 'AR' });
   const freightGl = await storage.createGlAccount({ code: 'FREIGHT', name: 'Freight Charges', type: 'EXPENSE', subType: 'EXPENSE' });
   
-  // Tax GLs
-  const cgstIn = await storage.createGlAccount({ code: 'CGST_IN', name: 'Input CGST', type: 'ASSET', subType: 'INPUT_TAX' });
-  const sgstIn = await storage.createGlAccount({ code: 'SGST_IN', name: 'Input SGST', type: 'ASSET', subType: 'INPUT_TAX' });
-  const igstIn = await storage.createGlAccount({ code: 'IGST_IN', name: 'Input IGST', type: 'ASSET', subType: 'INPUT_TAX' });
   const cgstOut = await storage.createGlAccount({ code: 'CGST_OUT', name: 'Output CGST', type: 'LIABILITY', subType: 'TAX_PAYABLE' });
   const sgstOut = await storage.createGlAccount({ code: 'SGST_OUT', name: 'Output SGST', type: 'LIABILITY', subType: 'TAX_PAYABLE' });
   const igstOut = await storage.createGlAccount({ code: 'IGST_OUT', name: 'Output IGST', type: 'LIABILITY', subType: 'TAX_PAYABLE' });
-  
   const hstOut = await storage.createGlAccount({ code: 'HST_OUT', name: 'HST Payable', type: 'LIABILITY', subType: 'TAX_PAYABLE' });
   const pstOut = await storage.createGlAccount({ code: 'PST_OUT', name: 'PST Payable', type: 'LIABILITY', subType: 'TAX_PAYABLE' });
   const gstOutCA = await storage.createGlAccount({ code: 'GST_OUT_CA', name: 'GST Payable (CA)', type: 'LIABILITY', subType: 'TAX_PAYABLE' });
+  const usSalesTax = await storage.createGlAccount({ code: 'US_SALES_TAX', name: 'US Sales Tax Payable', type: 'LIABILITY', subType: 'TAX_PAYABLE' });
 
-  // Tax Rules
   // India
   await storage.createTaxRule({ country: 'IN', ruleType: 'INTRA_STATE', taxName: 'CGST', rate: '9.0', glAccountId: cgstOut.id });
   await storage.createTaxRule({ country: 'IN', ruleType: 'INTRA_STATE', taxName: 'SGST', rate: '9.0', glAccountId: sgstOut.id });
   await storage.createTaxRule({ country: 'IN', ruleType: 'INTER_STATE', taxName: 'IGST', rate: '18.0', glAccountId: igstOut.id });
   
-  // Canada (Ontario - HST 13%)
-  await storage.createTaxRule({ country: 'CA', state: 'ON', ruleType: 'ALWAYS', taxName: 'HST', rate: '13.0', glAccountId: hstOut.id });
-  // Canada (British Columbia - GST 5% + PST 7%)
-  await storage.createTaxRule({ country: 'CA', state: 'BC', ruleType: 'ALWAYS', taxName: 'GST', rate: '5.0', glAccountId: gstOutCA.id });
-  await storage.createTaxRule({ country: 'CA', state: 'BC', ruleType: 'ALWAYS', taxName: 'PST', rate: '7.0', glAccountId: pstOut.id });
-
-  // Organizations
-  await storage.createOrganization({ name: 'Jeeva Organic India Pvt Ltd', country: 'IN', state: 'OD', gstin: '21AAACJ1234A1Z5' });
-  await storage.createOrganization({ name: 'Greenjeeva Canada Inc', country: 'CA', state: 'ON', gstin: '123456789 RT0001' });
-
-  // Contacts
-  await storage.createContact({ name: 'Local Customer Odisha', type: 'CUSTOMER', country: 'IN', state: 'OD' });
-  await storage.createContact({ name: 'Interstate Customer Delhi', type: 'CUSTOMER', country: 'IN', state: 'DL' });
-  await storage.createContact({ name: 'Canada Customer Ontario', type: 'CUSTOMER', country: 'CA', state: 'ON' });
-  await storage.createContact({ name: 'Canada Customer BC', type: 'CUSTOMER', country: 'CA', state: 'BC' });
-
-  // Products
-  await storage.createProduct({ name: 'Ashwagandha Powder', unitPrice: '1000', hsnCode: '1234' });
-  await storage.createProduct({ name: 'Turmeric Extract', unitPrice: '1500', hsnCode: '5678' });
+  // Canada (Grocery/Non-Grocery Logic)
+  // Manitoba: GST 5%, PST 8% for NON-GROCERY
+  await storage.createTaxRule({ country: 'CA', state: 'MB', ruleType: 'ALWAYS', taxName: 'GST', rate: '5.0', glAccountId: gstOutCA.id, isProductCategorySpecific: true, applicableCategories: ['NON-GROCERY'] });
+  await storage.createTaxRule({ country: 'CA', state: 'MB', ruleType: 'ALWAYS', taxName: 'PST', rate: '8.0', glAccountId: pstOut.id, isProductCategorySpecific: true, applicableCategories: ['NON-GROCERY'] });
+  // Grocery has 0% (no rules or 0% rule)
   
-  console.log("Seeding Complete.");
+  // USA Rule
+  await storage.createTaxRule({ country: 'US', ruleType: 'ALWAYS', taxName: 'Sales Tax', rate: '8.0', glAccountId: usSalesTax.id });
+
+  await storage.createOrganization({ name: 'Jeeva Organic India', country: 'IN', state: 'OD' });
+  await storage.createOrganization({ name: 'Greenjeeva Canada', country: 'CA', state: 'MB' });
+  await storage.createOrganization({ name: 'ERP US Entity', country: 'US', state: 'NY' });
+
+  await storage.createContact({ name: 'Manitoba Customer', type: 'CUSTOMER', country: 'CA', state: 'MB' });
+  await storage.createContact({ name: 'US Customer NY', type: 'CUSTOMER', country: 'US', state: 'NY' });
+
+  await storage.createProduct({ name: 'Electronics Item', unitPrice: '1000', category: 'NON-GROCERY' });
+  await storage.createProduct({ name: 'Fresh Vegetables', unitPrice: '500', category: 'GROCERY' });
 }
