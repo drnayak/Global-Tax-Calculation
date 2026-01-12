@@ -5,6 +5,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Loader2, Plus } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 
@@ -18,14 +19,15 @@ export default function Products() {
     sku: "",
     hsnCode: "",
     unitPrice: 0,
-    description: ""
+    description: "",
+    category: "NON-GROCERY"
   });
 
   const handleSubmit = async () => {
     try {
       await createProduct.mutateAsync(formData);
       setOpen(false);
-      setFormData({ name: "", sku: "", hsnCode: "", unitPrice: 0, description: "" });
+      setFormData({ name: "", sku: "", hsnCode: "", unitPrice: 0, description: "", category: "NON-GROCERY" });
       toast({ title: "Product added" });
     } catch {
       toast({ title: "Failed", variant: "destructive" });
@@ -65,9 +67,21 @@ export default function Products() {
                   <Input value={formData.hsnCode} onChange={e => setFormData({...formData, hsnCode: e.target.value})} />
                 </div>
               </div>
-              <div className="space-y-2">
-                <label className="text-sm font-medium">Unit Price</label>
-                <Input type="number" value={formData.unitPrice} onChange={e => setFormData({...formData, unitPrice: parseFloat(e.target.value)})} />
+              <div className="grid grid-cols-2 gap-4">
+                <div className="space-y-2">
+                  <label className="text-sm font-medium">Unit Price</label>
+                  <Input type="number" value={formData.unitPrice} onChange={e => setFormData({...formData, unitPrice: parseFloat(e.target.value)})} />
+                </div>
+                <div className="space-y-2">
+                  <label className="text-sm font-medium">Category</label>
+                  <Select value={formData.category} onValueChange={v => setFormData({...formData, category: v})}>
+                    <SelectTrigger><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="NON-GROCERY">Non-Grocery</SelectItem>
+                      <SelectItem value="GROCERY">Grocery</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
               </div>
               <div className="space-y-2">
                 <label className="text-sm font-medium">Description</label>
@@ -90,6 +104,7 @@ export default function Products() {
             <TableRow>
               <TableHead>SKU</TableHead>
               <TableHead>Name</TableHead>
+              <TableHead>Category</TableHead>
               <TableHead>HSN Code</TableHead>
               <TableHead>Description</TableHead>
               <TableHead className="text-right">Price</TableHead>
@@ -98,12 +113,13 @@ export default function Products() {
           <TableBody>
             {isLoading ? (
               <TableRow>
-                <TableCell colSpan={5} className="h-24 text-center"><Loader2 className="h-6 w-6 animate-spin mx-auto text-primary" /></TableCell>
+                <TableCell colSpan={6} className="h-24 text-center"><Loader2 className="h-6 w-6 animate-spin mx-auto text-primary" /></TableCell>
               </TableRow>
             ) : products?.map((product) => (
               <TableRow key={product.id} className="hover:bg-muted/30">
                 <TableCell className="font-mono text-xs">{product.sku}</TableCell>
                 <TableCell className="font-medium">{product.name}</TableCell>
+                <TableCell className="text-sm">{product.category}</TableCell>
                 <TableCell className="font-mono text-xs text-muted-foreground">{product.hsnCode}</TableCell>
                 <TableCell className="text-sm text-muted-foreground">{product.description}</TableCell>
                 <TableCell className="text-right font-mono font-medium">{product.unitPrice}</TableCell>

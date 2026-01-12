@@ -97,7 +97,6 @@ export async function registerRoutes(
       const product = await storage.getProduct(item.productId);
       if (!product) continue;
 
-      // Determine applicable rules for this specific product
       let applicableRules = [];
       if (org.country === 'IN') {
         const isIntraState = org.state === contact.state;
@@ -108,15 +107,15 @@ export async function registerRoutes(
       } else if (org.country === 'CA') {
         applicableRules = allRules.filter(r => r.state === contact.state);
       } else {
-        // Default rule for US or others
         applicableRules = allRules.filter(r => r.ruleType === 'ALWAYS' && (r.state === null || r.state === contact.state));
       }
 
-      // Filter by product category if rule is specific
       applicableRules = applicableRules.filter(r => {
         if (!r.isProductCategorySpecific) return true;
         const categories = (r.applicableCategories as string[]) || [];
-        return categories.includes(product.category || 'NON-GROCERY');
+        const prodCat = product.category || 'NON-GROCERY';
+        // Normalize comparison
+        return categories.some(cat => cat.toUpperCase() === prodCat.toUpperCase());
       });
 
       const unitPrice = item.unitPrice || Number(product.unitPrice);
@@ -154,13 +153,9 @@ export async function registerRoutes(
 
     const freight = input.freightAmount || 0;
     
-    // Apply tax on freight if applicable (standard behavior for GST/HST)
-    // For simplicity, we apply the weighted average tax rate of items to freight or use a specific rule.
-    // Here we use the first applicable rule found for the country to calculate freight tax as per Canadian GST requirement.
     let freightTax = 0;
     const freightTaxDetails = [];
     if (org.country === 'CA' || org.country === 'IN') {
-       // Find basic GST/HST rule for freight
        const basicRule = allRules.find(r => r.taxName.includes('GST') || r.taxName.includes('HST'));
        if (basicRule) {
          freightTax = freight * (Number(basicRule.rate) / 100);
@@ -281,7 +276,6 @@ async function seedData() {
   // Manitoba: GST 5%, PST 8% for NON-GROCERY
   await storage.createTaxRule({ country: 'CA', state: 'MB', ruleType: 'ALWAYS', taxName: 'GST', rate: '5.0', glAccountId: gstOutCA.id, isProductCategorySpecific: true, applicableCategories: ['NON-GROCERY'] });
   await storage.createTaxRule({ country: 'CA', state: 'MB', ruleType: 'ALWAYS', taxName: 'PST', rate: '8.0', glAccountId: pstOut.id, isProductCategorySpecific: true, applicableCategories: ['NON-GROCERY'] });
-  // Grocery has 0% (no rules or 0% rule)
   
   // USA Rule
   await storage.createTaxRule({ country: 'US', ruleType: 'ALWAYS', taxName: 'Sales Tax', rate: '8.0', glAccountId: usSalesTax.id });
