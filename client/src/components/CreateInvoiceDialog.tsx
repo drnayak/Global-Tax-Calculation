@@ -72,7 +72,14 @@ export function CreateInvoiceDialog() {
 
   const calculatedLines = useMemo(() => {
     if (!activeOrg || !activeContact || !products || !taxRules) {
-      return items.map(item => ({ ...item, taxRate: 0, taxAmount: 0, total: (item.unitPrice * item.quantity) - item.discountAmount, taxDetails: [] }));
+      return items.map(item => ({ 
+        ...item, 
+        taxRate: 0, 
+        taxAmount: 0, 
+        taxableValue: (item.unitPrice * item.quantity) - item.discountAmount,
+        total: (item.unitPrice * item.quantity) - item.discountAmount, 
+        taxDetails: [] 
+      }));
     }
 
     const countryRules = taxRules.filter(r => r.country === activeOrg.country);
@@ -81,7 +88,7 @@ export function CreateInvoiceDialog() {
       const product = products.find(p => String(p.id) === item.productId);
       const taxableValue = (item.unitPrice * item.quantity) - item.discountAmount;
       
-      if (!product) return { ...item, taxRate: 0, taxAmount: 0, total: taxableValue, taxDetails: [] };
+      if (!product) return { ...item, taxRate: 0, taxAmount: 0, taxableValue, total: taxableValue, taxDetails: [] };
 
       let applicableRules = [];
       if (activeOrg.country === 'IN') {
