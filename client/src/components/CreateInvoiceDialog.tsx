@@ -4,10 +4,11 @@ import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { useProducts, useCreateProduct } from "@/hooks/use-products";
+import { useProducts } from "@/hooks/use-products";
 import { useCreateInvoice } from "@/hooks/use-invoices";
 import { useOrganizations } from "@/hooks/use-organizations";
 import { useContacts } from "@/hooks/use-contacts";
+import { useTaxRules } from "@/hooks/use-accounting";
 import { Plus, Trash2, Loader2 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 
@@ -22,6 +23,7 @@ export function CreateInvoiceDialog() {
   const { data: orgs } = useOrganizations();
   const { data: contacts } = useContacts();
   const { data: products } = useProducts();
+  const { data: taxRules } = useTaxRules();
   const createInvoice = useCreateInvoice();
   const { toast } = useToast();
   
@@ -65,21 +67,98 @@ export function CreateInvoiceDialog() {
     setItems(newItems);
   };
 
+  const activeOrg = useMemo(() => orgs?.find(o => String(o.id) === formData.organizationId), [orgs, formData.organizationId]);
+  const activeContact = useMemo(() => contacts?.find(c => String(c.id) === formData.contactId), [contacts, formData.contactId]);
+
+  const calculatedLines = useMemo(() => {
+    if (!activeOrg || !activeContact || !products || !taxRules) {
+      return items.map(item => ({ ...item, taxRate: 0, taxAmount: 0, total: (item.unitPrice * item.quantity) - item.discountAmount, taxDetails: [] }));
+    }
+
+    const countryRules = taxRules.filter(r => r.country === activeOrg.country);
+
+    return items.map(item => {
+      const product = products.find(p => String(p.id) === item.productId);
+      const taxableValue = (item.unitPrice * item.quantity) - item.discountAmount;
+      
+      if (!product) return { ...item, taxRate: 0, taxAmount: 0, total: taxableValue, taxDetails: [] };
+
+      let applicableRules = [];
+      if (activeOrg.country === 'IN') {
+        const isIntraState = activeOrg.state === activeContact.state;
+        applicableRules = countryRules.filter(r => 
+          (isIntraState ? r.ruleType === 'INTRA_STATE' : r.ruleType === 'INTER_STATE') && 
+          (r.state === null || r.state === activeOrg.state)
+        );
+      } else if (activeOrg.country === 'CA') {
+        applicableRules = countryRules.filter(r => r.state === activeContact.state);
+      } else {
+        applicableRules = countryRules.filter(r => r.ruleType === 'ALWAYS' && (r.state === null || r.state === activeContact.state));
+      }
+
+      applicableRules = applicableRules.filter(r => {
+        if (!r.isProductCategorySpecific) return true;
+        const categories = (r.applicableCategories as string[]) || [];
+        const prodCat = product.category || 'NON-GROCERY';
+        return categories.some(cat => cat.toUpperCase() === prodCat.toUpperCase());
+      });
+
+      let lineTaxAmount = 0;
+      let lineTaxRate = 0;
+      const taxDetails = applicableRules.map(rule => {
+        const rate = parseFloat(rule.rate);
+        const amount = taxableValue * (rate / 100);
+        lineTaxAmount += amount;
+        lineTaxRate += rate;
+        return { name: rule.taxName, rate, amount };
+      });
+
+      return {
+        ...item,
+        taxRate: lineTaxRate,
+        taxAmount: lineTaxAmount,
+        taxDetails,
+        total: taxableValue + lineTaxAmount,
+        taxableValue
+      };
+    });
+  }, [items, activeOrg, activeContact, products, taxRules]);
+
   const totals = useMemo(() => {
-    let itemTotal = 0;
-    items.forEach(item => {
-      itemTotal += (item.unitPrice * item.quantity) - item.discountAmount;
+    let taxableAmount = 0;
+    let taxTotal = 0;
+    const taxBreakdown: Record<string, number> = {};
+
+    calculatedLines.forEach(line => {
+      taxableAmount += line.taxableValue || 0;
+      taxTotal += line.taxAmount;
+      line.taxDetails.forEach(tax => {
+        taxBreakdown[tax.name] = (taxBreakdown[tax.name] || 0) + tax.amount;
+      });
     });
     
     const freight = formData.freightAmount || 0;
-    const subtotal = itemTotal + freight;
+    // Freight tax simulation (matching server logic)
+    let freightTax = 0;
+    if (activeOrg && (activeOrg.country === 'CA' || activeOrg.country === 'IN')) {
+       const gstRule = taxRules?.find(r => r.country === activeOrg.country && (r.taxName.includes('GST') || r.taxName.includes('HST')));
+       if (gstRule) {
+         freightTax = freight * (parseFloat(gstRule.rate) / 100);
+         const name = `${gstRule.taxName} (Freight)`;
+         taxBreakdown[name] = (taxBreakdown[name] || 0) + freightTax;
+       }
+    }
+
+    const grandTotal = taxableAmount + taxTotal + freight + freightTax;
     
     return {
-      itemTotal,
+      taxableAmount,
+      taxTotal: taxTotal + freightTax,
       freight,
-      subtotal
+      grandTotal,
+      taxBreakdown
     };
-  }, [items, formData.freightAmount]);
+  }, [calculatedLines, formData.freightAmount, activeOrg, taxRules]);
 
   const handleSubmit = async () => {
     if (!formData.organizationId || !formData.contactId || items.some(i => !i.productId)) {
@@ -121,9 +200,9 @@ export function CreateInvoiceDialog() {
           <Plus className="w-4 h-4 mr-2" /> New Invoice
         </Button>
       </DialogTrigger>
-      <DialogContent className="max-w-4xl max-h-[90vh] overflow-y-auto">
+      <DialogContent className="max-w-6xl max-h-[95vh] overflow-y-auto">
         <DialogHeader>
-          <DialogTitle>New {formData.type} Invoice</DialogTitle>
+          <DialogTitle>Create {formData.type} Invoice</DialogTitle>
         </DialogHeader>
         
         <div className="space-y-6 py-4">
@@ -162,31 +241,33 @@ export function CreateInvoiceDialog() {
             </div>
           </div>
 
-          <div className="border rounded-lg overflow-hidden">
+          <div className="border rounded-lg overflow-hidden bg-card">
             <Table>
-              <TableHeader className="bg-muted/30">
+              <TableHeader className="bg-muted/50">
                 <TableRow>
-                  <TableHead className="w-[300px]">Product</TableHead>
-                  <TableHead>Qty</TableHead>
-                  <TableHead>Unit Price</TableHead>
-                  <TableHead>Disc</TableHead>
-                  <TableHead className="text-right">Total</TableHead>
-                  <TableHead className="w-[50px]"></TableHead>
+                  <TableHead className="w-[250px]">Product / Service</TableHead>
+                  <TableHead className="w-[80px]">Qty</TableHead>
+                  <TableHead className="w-[120px]">Rate</TableHead>
+                  <TableHead className="w-[120px]">Taxable Value</TableHead>
+                  <TableHead className="w-[80px]">Tax %</TableHead>
+                  <TableHead className="w-[120px]">Tax Amount</TableHead>
+                  <TableHead className="text-right w-[120px]">Total</TableHead>
+                  <TableHead className="w-[40px]"></TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {items.map((item, index) => (
+                {calculatedLines.map((line, index) => (
                   <TableRow key={index} className="group">
                     <TableCell>
                       <Select 
-                        value={item.productId} 
+                        value={line.productId} 
                         onValueChange={v => handleProductChange(index, v)}
                       >
                         <SelectTrigger className="h-8"><SelectValue placeholder="Select Product" /></SelectTrigger>
                         <SelectContent>
                           {products?.map(p => (
                             <SelectItem key={p.id} value={String(p.id)}>
-                              {p.name} <span className="text-[10px] text-muted-foreground ml-2">({p.category})</span>
+                              {p.name} <span className="text-[10px] text-muted-foreground ml-2">({p.hsnCode})</span>
                             </SelectItem>
                           ))}
                         </SelectContent>
@@ -195,33 +276,34 @@ export function CreateInvoiceDialog() {
                     <TableCell>
                       <Input 
                         type="number" 
-                        className="h-8 w-20 font-mono"
-                        value={item.quantity} 
+                        className="h-8 px-2 font-mono"
+                        value={line.quantity} 
                         onChange={e => handleItemChange(index, 'quantity', parseFloat(e.target.value) || 0)} 
                       />
                     </TableCell>
                     <TableCell>
                       <Input 
                         type="number" 
-                        className="h-8 w-24 font-mono"
-                        value={item.unitPrice} 
+                        className="h-8 px-2 font-mono"
+                        value={line.unitPrice} 
                         onChange={e => handleItemChange(index, 'unitPrice', parseFloat(e.target.value) || 0)} 
                       />
                     </TableCell>
-                    <TableCell>
-                      <Input 
-                        type="number" 
-                        className="h-8 w-20 font-mono"
-                        value={item.discountAmount} 
-                        onChange={e => handleItemChange(index, 'discountAmount', parseFloat(e.target.value) || 0)} 
-                      />
+                    <TableCell className="font-mono text-sm">
+                      {line.taxableValue?.toFixed(2)}
                     </TableCell>
-                    <TableCell className="text-right font-mono font-medium">
-                      {((item.unitPrice * item.quantity) - item.discountAmount).toFixed(2)}
+                    <TableCell className="font-mono text-sm text-muted-foreground">
+                      {line.taxRate > 0 ? `${line.taxRate}%` : "0%"}
+                    </TableCell>
+                    <TableCell className="font-mono text-sm text-destructive/80">
+                      {line.taxAmount?.toFixed(2)}
+                    </TableCell>
+                    <TableCell className="text-right font-mono font-bold">
+                      {line.total?.toFixed(2)}
                     </TableCell>
                     <TableCell>
-                      <Button variant="ghost" size="icon" className="h-8 w-8 text-destructive" onClick={() => removeItem(index)}>
-                        <Trash2 className="w-4 h-4" />
+                      <Button variant="ghost" size="icon" className="h-6 w-6 text-destructive opacity-0 group-hover:opacity-100 transition-opacity" onClick={() => removeItem(index)}>
+                        <Trash2 className="w-3 h-3" />
                       </Button>
                     </TableCell>
                   </TableRow>
@@ -229,59 +311,73 @@ export function CreateInvoiceDialog() {
               </TableBody>
             </Table>
             <div className="p-3 bg-muted/10 border-t">
-              <Button variant="outline" size="sm" onClick={addItem} className="h-8">
-                <Plus className="w-3 h-3 mr-2" /> Add Line Item
+              <Button variant="outline" size="sm" onClick={addItem} className="h-8 text-xs">
+                <Plus className="w-3 h-3 mr-2" /> Add Line
               </Button>
             </div>
           </div>
 
-          <div className="flex flex-col md:flex-row gap-6 items-start justify-between">
-            <div className="w-full md:w-1/3 p-4 bg-muted/20 rounded-lg space-y-4">
-               <div className="space-y-2">
-                 <div className="flex items-center gap-2">
-                   <label className="text-xs font-semibold uppercase text-muted-foreground">Freight / Other Charges</label>
-                 </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-8 items-start">
+            <div className="space-y-4">
+              <div className="p-4 bg-muted/20 rounded-lg border space-y-3">
+                 <label className="text-xs font-bold uppercase text-muted-foreground">Freight & Other Charges</label>
                  <Input 
                   type="number" 
                   className="font-mono h-9"
+                  placeholder="0.00"
                   value={formData.freightAmount} 
                   onChange={e => setFormData({...formData, freightAmount: parseFloat(e.target.value) || 0})} 
                  />
-               </div>
+                 <p className="text-[10px] text-muted-foreground">Taxes may apply to freight based on country rules (GST/HST).</p>
+              </div>
+              
+              <div className="p-4 border rounded-lg bg-card">
+                <h4 className="text-xs font-bold uppercase text-muted-foreground mb-4">Tax Breakdown</h4>
+                <div className="space-y-2">
+                  {Object.entries(totals.taxBreakdown).length > 0 ? (
+                    Object.entries(totals.taxBreakdown).map(([name, amount]) => (
+                      <div key={name} className="flex justify-between text-xs">
+                        <span className="text-muted-foreground">Add : {name}</span>
+                        <span className="font-mono font-medium">{amount.toFixed(2)}</span>
+                      </div>
+                    ))
+                  ) : (
+                    <p className="text-xs text-muted-foreground italic">No taxes applicable yet.</p>
+                  )}
+                </div>
+              </div>
             </div>
 
-            <div className="w-full md:w-1/2 space-y-3 bg-card p-6 border rounded-xl shadow-sm">
+            <div className="bg-primary/5 p-6 rounded-xl border-2 border-primary/10 space-y-4">
+              <div className="flex justify-between items-center border-b pb-2">
+                <span className="text-sm font-medium text-muted-foreground uppercase">Taxable Amount</span>
+                <span className="font-mono font-bold text-lg">{totals.taxableAmount.toFixed(2)}</span>
+              </div>
+              
               <div className="flex justify-between items-center text-sm">
-                <span className="text-muted-foreground">Item Total:</span>
-                <span className="font-mono font-medium">${totals.itemTotal.toFixed(2)}</span>
+                <span className="text-muted-foreground">Total Tax</span>
+                <span className="font-mono font-medium">{totals.taxTotal.toFixed(2)}</span>
               </div>
+
               <div className="flex justify-between items-center text-sm">
-                <span className="text-muted-foreground">Freight:</span>
-                <span className="font-mono font-medium">${totals.freight.toFixed(2)}</span>
+                <span className="text-muted-foreground">Freight Charges</span>
+                <span className="font-mono font-medium">{totals.freight.toFixed(2)}</span>
               </div>
-              <div className="h-px bg-border my-2" />
-              <div className="flex justify-between items-center text-sm font-semibold">
-                <span>Subtotal:</span>
-                <span className="font-mono">${totals.subtotal.toFixed(2)}</span>
+
+              <div className="pt-4 border-t-2 border-primary/20 flex justify-between items-end">
+                <div>
+                  <p className="text-[10px] font-bold uppercase text-primary mb-1">Total Amount After Tax</p>
+                  <p className="text-3xl font-mono font-black text-primary">₹{totals.grandTotal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</p>
+                </div>
               </div>
-              <div className="space-y-1 mt-4 p-3 bg-muted/30 rounded-lg">
-                <p className="text-[10px] uppercase font-bold text-muted-foreground mb-2">Taxes (Breakdown in Invoice View)</p>
-                <p className="text-xs text-muted-foreground italic">Line-item tax rates & summary are calculated upon posting.</p>
-              </div>
-              <div className="h-px bg-border my-2" />
-              <div className="flex justify-between items-center">
-                <span className="text-lg font-bold">Total:</span>
-                <span className="text-xl font-bold font-mono text-primary">${totals.subtotal.toFixed(2)}*</span>
-              </div>
-              <p className="text-[10px] text-right text-muted-foreground">* Taxes added automatically based on region & category</p>
             </div>
           </div>
         </div>
         
         <DialogFooter className="border-t pt-4">
           <Button variant="outline" onClick={() => setOpen(false)}>Cancel</Button>
-          <Button onClick={handleSubmit} disabled={createInvoice.isPending} className="px-8">
-            {createInvoice.isPending && <Loader2 className="w-4 h-4 mr-2 animate-spin" />} Post Invoice
+          <Button onClick={handleSubmit} disabled={createInvoice.isPending} className="px-12 bg-primary hover:bg-primary/90">
+            {createInvoice.isPending ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : "Post Document"}
           </Button>
         </DialogFooter>
       </DialogContent>
